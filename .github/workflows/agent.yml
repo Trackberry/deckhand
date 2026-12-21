@@ -536,6 +536,7 @@ jobs:
           # no BASH_ENV. Like the steps after it, this still trusts PATH.
           GH_CONFIG_DIR: ${{ runner.temp }}/gh-config-empty
           BASH_ENV: ""
+          REVIEWS: ${{ vars.DECKHAND_PR_REVIEWS }}
         run: |
           mkdir -p "$GH_CONFIG_DIR"
           pub="$RUNNER_TEMP/deckhand-publish"
@@ -606,6 +607,25 @@ jobs:
             if [ "$status" = created ] || [ "$status" = updated ]; then
               echo "Report published ($status) with $(( ${#attach[@]} / 2 )) screenshot(s) offered"
               [ -z "$reason" ] || echo "::warning::published, but: $reason"
+              # DECKHAND_PR_REVIEWS=true: the report's last verdict line also
+              # becomes a formal review on the reviewed commit, so
+              # rebase-deckhand[bot] shows under Reviewers (approved, changes
+              # requested). GitHub marks it stale when new commits land.
+              if [ "$REVIEWS" = true ]; then
+                verdict=$(LC_ALL=C grep -iE '^[#*_> ]*verdict[*_ ]*:?[*_ ]*(safe to merge|needs a human)' "$pub/report.md" | tail -n 1 |
+                          sed -E 's/^[#*_> ]*[Vv][Ee][Rr][Dd][Ii][Cc][Tt][*_ ]*:?[*_ ]*//' | cut -c1-500 || true)
+                case "$(printf '%s' "$verdict" | tr '[:upper:]' '[:lower:]')" in
+                  "safe to merge"*) event=APPROVE ;;
+                  "needs a human"*) event=REQUEST_CHANGES ;;
+                  *) event=COMMENT verdict="no verdict line in the report" ;;
+                esac
+                body="**Verdict:** $verdict"$'\n\n'"The full review is in this PR's [Artifacts tab]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/pull/$NUMBER/artifacts) (deckhand-report, commit ${sha:0:7})."
+                if gh api -X POST "repos/$GITHUB_REPOSITORY/pulls/$NUMBER/reviews" -f event="$event" -f commit_id="$sha" -f body="$body" --jq '"review: \(.state)"'; then
+                  :
+                else
+                  echo "::warning::the formal review could not be submitted"
+                fi
+              fi
             else
               why="publishing failed: ${reason:-$(head -c 300 "$pub/err")}"
             fi
