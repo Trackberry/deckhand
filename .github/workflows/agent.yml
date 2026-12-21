@@ -366,18 +366,20 @@ jobs:
 
       # A run on a PR in a repository with DECKHAND_PR_ARTIFACTS=true also
       # writes a report the step after Claude publishes to the PR's Artifacts
-      # tab (a public preview). The file stays out of git status here.
+      # tab (a public preview). Private repositories only: the report quotes
+      # command output, and nothing masks secrets in it. The file stays out
+      # of git status here.
       - name: Report file stays untracked
-        if: vars.DECKHAND_PR_ARTIFACTS == 'true' && (steps.pr.outputs.head != '' || github.event.pull_request.number)
+        if: vars.DECKHAND_PR_ARTIFACTS == 'true' && env.HAS_DECKHAND == 'true' && github.event.repository.private && (steps.pr.outputs.head != '' || github.event.pull_request.number)
         run: |
           rm -f .deckhand-report.md
-          echo '/.deckhand-report.md' >> .git/info/exclude
+          grep -qxF '/.deckhand-report.md' .git/info/exclude 2>/dev/null || echo '/.deckhand-report.md' >> .git/info/exclude
 
       - name: Instructions and tools for siblings
         id: prompt
         env:
           SIBLINGS: ${{ inputs.siblings }}
-          ARTIFACT: ${{ vars.DECKHAND_PR_ARTIFACTS == 'true' && (steps.pr.outputs.head != '' || github.event.pull_request.number != null) }}
+          ARTIFACT: ${{ vars.DECKHAND_PR_ARTIFACTS == 'true' && env.HAS_DECKHAND == 'true' && github.event.repository.private && (steps.pr.outputs.head != '' || github.event.pull_request.number != null) }}
         run: |
           tools=""
           for s in $SIBLINGS; do
@@ -388,7 +390,7 @@ jobs:
           # text: it is passed inside claude_args, which is parsed like a shell.
           text=""
           if [ "$ARTIFACT" = true ]; then
-            text="This run is on a pull request. Besides your final comment, write a full report for the reviewer as Markdown to the file .deckhand-report.md at the root of the checkout: what you were asked, what you checked and how (files read, commands run and their results, test results), what you changed and why, what you could not check, and your verdict. Never commit that file or mention it in a commit: after you finish, the workflow publishes it to the Artifacts tab of the pull request, tied to its head commit. Keep it under 200 KB. Keep your final comment short: the verdict, what you changed, and that the full report is in the Artifacts tab."
+            text="This run is on a pull request. Besides your final comment, write a full report for the reviewer as Markdown to the file .deckhand-report.md at the root of the checkout: what you were asked, what you checked and how (files read, commands run and their results, test results), what you changed and why, what you could not check, and your verdict. Never put environment variables, tokens, credentials or the contents of configuration files in it. Never commit that file or mention it in a commit: after you finish, the workflow publishes it to the Artifacts tab of the pull request, tied to its head commit. Keep it under 190 KB. Keep your final comment short: the verdict, what you changed, and that the full report is in the Artifacts tab."
           fi
           [ -z "$SIBLINGS" ] || text="${text:+$text }Sibling repositories of this organization are checked out next to this one, in ../siblings/: $SIBLINGS. When the task needs a change in one of them (a private gem this repository uses), make it in that checkout and leave it uncommitted: after you finish, the workflow pushes it to a claude/ branch of that repository and links it on the issue. To test this repository against the edited gem, point its Gemfile entry at path ../siblings/NAME and run mise exec -- bundle install --prefer-local, for the test run only: put Gemfile and Gemfile.lock back as they were before you commit, because this repository's branch keeps the released version until the gem is released and bumped. In your final comment, say which siblings you changed and that the gem needs a release first. Never edit anything under .github in a sibling."
           {
@@ -523,24 +525,36 @@ jobs:
       # A regular file with one link only, so a symlink or hard link to a
       # runner secret cannot be published.
       - name: Publish the report as a PR artifact
-        if: always() && steps.claude.outcome == 'success' && vars.DECKHAND_PR_ARTIFACTS == 'true' && steps.deckhand.outputs.token != '' && (steps.pr.outputs.head != '' || github.event.pull_request.number)
+        if: always() && steps.claude.outcome == 'success' && steps.deckhand.outputs.token != '' && github.event.repository.private && vars.DECKHAND_PR_ARTIFACTS == 'true' && (steps.pr.outputs.head != '' || github.event.pull_request.number)
         env:
           GH_TOKEN: ${{ steps.deckhand.outputs.token }}
           NUMBER: ${{ github.event.issue.number || github.event.pull_request.number }}
+          # Not what the agent may have planted: an empty gh config (a
+          # config.yml in ~/.config/gh could send the token to a socket) and
+          # no BASH_ENV. Like the steps after it, this still trusts PATH.
+          GH_CONFIG_DIR: ${{ runner.temp }}/gh-config-empty
+          BASH_ENV: ""
         run: |
-          f=.deckhand-report.md
-          if [ -z "$(find "$f" -maxdepth 0 -type f -links 1 -size -200k 2>/dev/null)" ]; then
-            if [ -e "$f" ] || [ -L "$f" ]; then echo "::warning::$f is not a plain file under 200 KB, not published"; else echo "No report written"; fi
+          mkdir -p "$GH_CONFIG_DIR"
+          f=.deckhand-report.md copy="$RUNNER_TEMP/deckhand-report.md"
+          # The checks guard against mistakes; the agent could write any
+          # file it can read into the report anyway.
+          if [ -z "$(find "$f" -maxdepth 0 -type f -links 1 -size +0 -size -200k 2>/dev/null)" ]; then
+            if [ -e "$f" ] || [ -L "$f" ]; then echo "::warning::$f is empty or not a plain file under 200 KB, not published"; else echo "No report written"; fi
             rm -f "$f"; exit 0
           fi
-          sha=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$NUMBER" --jq .head.sha)
-          if gh api -X PUT -H "X-GitHub-Api-Version: 2026-03-10" "repos/$GITHUB_REPOSITORY/pulls/$NUMBER/artifacts/deckhand-report" \
-              -f type=generic -f commit_oid="$sha" -F body=@"$f" --jq '"published, version for \(.commit_oid // "?")"'; then
+          cp -- "$f" "$copy"; rm -f "$f"
+          if sha=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$NUMBER" --jq .head.sha) &&
+             gh api -X PUT -H "X-GitHub-Api-Version: 2026-03-10" "repos/$GITHUB_REPOSITORY/pulls/$NUMBER/artifacts/deckhand-report" \
+               -f type=generic -f commit_oid="$sha" -F body=@"$copy" --jq '"published, version for \(.commit_oid // "?")"'; then
             :
           else
-            echo "::warning::the report could not be published as a PR artifact (public preview)"
+            # Not lost: the run's summary keeps it (the agent's comment points
+            # at the Artifacts tab, so say where it went).
+            echo "::warning::the report could not be published as a PR artifact (public preview); it is in this run's summary"
+            cat "$copy" >> "$GITHUB_STEP_SUMMARY"
           fi
-          rm -f "$f"
+          rm -f "$copy"
 
       - name: Out of the night queue
         if: always() && github.event_name == 'issues'
