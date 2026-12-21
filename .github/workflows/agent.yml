@@ -377,6 +377,17 @@ jobs:
             grep -qxF "$p" .git/info/exclude 2>/dev/null || echo "$p" >> .git/info/exclude
           done
 
+      # The PR's head as the agent starts: a formal review approves only
+      # this commit, and only if it is still the head when the report is out.
+      - name: Head before Claude
+        id: head
+        if: vars.DECKHAND_PR_REVIEWS == 'true' && (steps.pr.outputs.head != '' || github.event.pull_request.number)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NUMBER: ${{ github.event.issue.number || github.event.pull_request.number }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/pulls/$NUMBER" --jq '"sha=\(.head.sha)\nauthor=\(.user.login)"' >> "$GITHUB_OUTPUT"
+
       - name: Instructions and tools for siblings
         id: prompt
         env:
@@ -537,6 +548,8 @@ jobs:
           GH_CONFIG_DIR: ${{ runner.temp }}/gh-config-empty
           BASH_ENV: ""
           REVIEWS: ${{ vars.DECKHAND_PR_REVIEWS }}
+          HEAD_BEFORE: ${{ steps.head.outputs.sha }}
+          PR_AUTHOR: ${{ steps.head.outputs.author }}
         run: |
           mkdir -p "$GH_CONFIG_DIR"
           pub="$RUNNER_TEMP/deckhand-publish"
@@ -607,23 +620,36 @@ jobs:
             if [ "$status" = created ] || [ "$status" = updated ]; then
               echo "Report published ($status) with $(( ${#attach[@]} / 2 )) screenshot(s) offered"
               [ -z "$reason" ] || echo "::warning::published, but: $reason"
-              # DECKHAND_PR_REVIEWS=true: the report's last verdict line also
-              # becomes a formal review on the reviewed commit, so
-              # rebase-deckhand[bot] shows under Reviewers (approved, changes
-              # requested). GitHub marks it stale when new commits land.
-              if [ "$REVIEWS" = true ]; then
-                verdict=$(LC_ALL=C grep -iE '^[#*_> ]*verdict[*_ ]*:?[*_ ]*(safe to merge|needs a human)' "$pub/report.md" | tail -n 1 |
-                          sed -E 's/^[#*_> ]*[Vv][Ee][Rr][Dd][Ii][Cc][Tt][*_ ]*:?[*_ ]*//' | cut -c1-500 || true)
-                case "$(printf '%s' "$verdict" | tr '[:upper:]' '[:lower:]')" in
-                  "safe to merge"*) event=APPROVE ;;
-                  "needs a human"*) event=REQUEST_CHANGES ;;
-                  *) event=COMMENT verdict="no verdict line in the report" ;;
+              # DECKHAND_PR_REVIEWS=true: the report's verdict also becomes a
+              # formal review from rebase-deckhand[bot], so it shows under
+              # Reviewers. Only the report's last non-empty line counts,
+              # exactly as the review request asks for it, and the body is
+              # fixed text: the reasoning stays in the artifact. It approves
+              # only the commit the agent started on, still the head, with no
+              # commit of its own on the PR; otherwise it is a comment. No
+              # review on a PR the App opened (GitHub refuses self-review) or
+              # without a verdict line. A changes-requested review stays until
+              # dismissed or followed by an approval.
+              if [ "$REVIEWS" = true ] && [ "$PR_AUTHOR" != "rebase-deckhand[bot]" ]; then
+                last=$(grep -v '^[[:space:]]*$' "$pub/report.md" | tail -n 1 | sed 's/[[:space:]]*$//' || true)
+                case "$last" in
+                  "Verdict: safe to merge") event=APPROVE text="safe to merge" ;;
+                  "Verdict: needs a human"*) event=REQUEST_CHANGES text="needs a human" ;;
+                  *) event="" ;;
                 esac
-                body="**Verdict:** $verdict"$'\n\n'"The full review is in this PR's [Artifacts tab]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/pull/$NUMBER/artifacts) (deckhand-report, commit ${sha:0:7})."
-                if gh api -X POST "repos/$GITHUB_REPOSITORY/pulls/$NUMBER/reviews" -f event="$event" -f commit_id="$sha" -f body="$body" --jq '"review: \(.state)"'; then
-                  :
+                if [ "$event" = APPROVE ]; then
+                  own=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$NUMBER/commits?per_page=100" \
+                          --jq '[.[] | select(.author.login == "rebase-deckhand[bot]" or .author.login == "claude[bot]")] | length' || echo 1)
+                  if [ "$sha" != "$HEAD_BEFORE" ] || [ "$own" != 0 ]; then
+                    event=COMMENT text="safe to merge, but not approved: the PR has commits by the agent or changed during the review"
+                  fi
+                fi
+                if [ -n "$event" ]; then
+                  body="**Verdict:** $text"$'\n\n'"The full review is in this PR's [Artifacts tab]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/pull/$NUMBER/artifacts) (deckhand-report, commit ${sha:0:7})."
+                  gh api -X POST "repos/$GITHUB_REPOSITORY/pulls/$NUMBER/reviews" -f event="$event" -f commit_id="$sha" -f body="$body" --jq '"review: \(.state)"' ||
+                    echo "::warning::the formal review could not be submitted"
                 else
-                  echo "::warning::the formal review could not be submitted"
+                  echo "No verdict line at the end of the report: no formal review"
                 fi
               fi
             else
