@@ -16,7 +16,8 @@
 #   night  aiops (checks/night_queue.py) adds `in-progress` to an issue labelled
 #          `agent`, as the App bot in the variable AGENT_QUEUE_BOT (with its
 #          [bot] suffix). The last step takes `agent` and `in-progress` off
-#          again, adding `agent-failed` when the run did not succeed.
+#          again, adding `agent-failed` when the run did not succeed and
+#          removing it when a retry did.
 # Never on aiops-error issues or aiops-fix/* PRs: they quote production text
 # anyone can write, and aiops-fix.yml keeps their code from running with
 # secrets until a human has read it.
@@ -676,6 +677,9 @@ jobs:
             gh label create agent-failed -R "$GITHUB_REPOSITORY" --color B60205 \
               --description "A night queue run did not finish; add agent to retry" 2>/dev/null || true
             gh issue edit "$ISSUE" -R "$GITHUB_REPOSITORY" --add-label agent-failed
+          else
+            # A retry that succeeded clears an earlier failure.
+            gh issue edit "$ISSUE" -R "$GITHUB_REPOSITORY" --remove-label agent-failed >/dev/null 2>&1 || true
           fi
 
   publish:
