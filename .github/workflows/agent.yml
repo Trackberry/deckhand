@@ -17,7 +17,10 @@
 #          `agent`, as the App bot in the variable AGENT_QUEUE_BOT (with its
 #          [bot] suffix). The last step takes `agent` and `in-progress` off
 #          again, adding `agent-failed` when the run did not succeed and
-#          removing it when a retry did.
+#          removing it when a retry did. In a private repository a night run
+#          may take 3 hours (a day run: 60 minutes). deckhand's token dies
+#          after one, so what the agent could not push by then, or before it
+#          was cut off, is pushed by the leftovers job with a fresh token.
 # Never on aiops-error issues or aiops-fix/* PRs: they quote production text
 # anyone can write, and aiops-fix.yml keeps their code from running with
 # secrets until a human has read it.
@@ -43,6 +46,11 @@
 #             the issue. No PR is opened: as for the caller's own branch, a
 #             human opens it, so no CI runs code nobody has looked at, except
 #             where CI runs on every push (the webtranslateit repositories).
+#
+#   leftovers (GitHub-hosted, only after a long night run or one that failed)
+#             pushes what the agent left in the checkout to its branch, and
+#             posts its final message. There, so the App's private key is not
+#             used on the agent runner once Claude's code has run.
 #
 # What Claude can do on the runner: it edits files and runs tests, and a test
 # is Ruby it may have written, so the shell allowlist keeps an honest run on
@@ -203,7 +211,9 @@ jobs:
     # public ones on ubuntu-latest: org runner groups refuse them, their
     # minutes are free, and nothing a stranger can reach touches the Mac.
     runs-on: ${{ github.event.repository.private && fromJSON('["self-hosted", "agent-runner"]') || 'ubuntu-latest' }}
-    timeout-minutes: 60
+    # A night run on the Mac mini gets 3 hours of Claude (LONG_RUN below) and
+    # the time to set up and to push what is left.
+    timeout-minutes: ${{ github.event_name == 'issues' && github.event.repository.private && 210 || 60 }}
     # Job level, so the runs that skip never enter the group and cannot cancel
     # a pending one. One run per issue or PR at a time.
     concurrency:
@@ -220,11 +230,16 @@ jobs:
       CLAUDE_CODE_SUBPROCESS_ENV_SCRUB: "1"
       # A step's if: can't read secrets; this says whether deckhand is set up.
       HAS_DECKHAND: ${{ secrets.DECKHAND_APP_ID != '' && secrets.DECKHAND_PRIVATE_KEY != '' }}
+      LONG_RUN: ${{ github.event_name == 'issues' && github.event.repository.private && secrets.DECKHAND_APP_ID != '' && secrets.DECKHAND_PRIVATE_KEY != '' }}
       DISABLE_SPRING: "1"
       # The Mac mini also runs interactive Claude sessions.
       PARALLEL_WORKERS: "2"
     outputs:
       patches: ${{ steps.patches.outputs.any }}
+      leftovers: ${{ steps.leftovers.outputs.any }}
+      outcome: ${{ steps.claude.outcome }}
+      minutes: ${{ steps.leftovers.outputs.minutes }}
+      before: ${{ steps.before.outputs.commit }}
     steps:
       # A comment on a PR carries no branch name: look it up before anything
       # of the PR's runs.
@@ -407,6 +422,7 @@ jobs:
             text="This run is on a pull request. Besides your final comment, write a full report for the reviewer as Markdown to the file .deckhand-report.md at the root of the checkout: what you were asked, what you checked and how (files read, commands run and their results, test results), what you changed and why, what you could not check, and your verdict. Never put environment variables, tokens, credentials or the contents of configuration files in it. Never commit that file or mention it in a commit: after you finish, the workflow publishes it to the Artifacts tab of the pull request, tied to its head commit. Keep it under 190 KB. When you changed something a user sees and the project has system tests (Capybara), take screenshots of the pages you changed, before and after when you can, with save_screenshot from a test you run, given an absolute path inside the folder .deckhand-shots at the root of the checkout (Rails.root.join of it, since a relative path lands under Capybara.save_path): at most 10 PNG or JPEG files under 9 MB each, named with letters, digits, dots, hyphens and underscores only and starting with a letter or digit, and reference each one in the report as a Markdown image with a relative path such as ./.deckhand-shots/after.png. Remove any test code you added only for the screenshots, and never commit the screenshots. Keep your final comment short: the verdict, what you changed, and that the full report is in the Artifacts tab."
           fi
           [ -z "$SIBLINGS" ] || text="${text:+$text }Sibling repositories of this organization are checked out next to this one, in ../siblings/: $SIBLINGS. When the task needs a change in one of them (a private gem this repository uses), make it in that checkout and leave it uncommitted: after you finish, the workflow pushes it to a claude/ branch of that repository and links it on the issue. To test this repository against the edited gem, point its Gemfile entry at path ../siblings/NAME and run mise exec -- bundle install --prefer-local, for the test run only: put Gemfile and Gemfile.lock back as they were before you commit, because this repository's branch keeps the released version until the gem is released and bumped. In your final comment, say which siblings you changed and that the gem needs a release first. Never edit anything under .github in a sibling."
+          [ "$LONG_RUN" != true ] || text="${text:+$text }This is a long run: you have up to 3 hours. Commit and push each finished part as you go, not only at the end. The GitHub token you were given stops working about 55 minutes after the start: from then on, commits and updates to your comment fail with an authentication error. That is expected. Do not retry or look for another way to push: keep working and leave every change saved in the checkout, with no scratch files left in it. When you finish, the workflow commits what is left to your branch and posts your final message on the issue, so make that final message the complete PR body."
           {
             echo 'text<<EOF_PROMPT'
             echo "$text"
@@ -432,8 +448,35 @@ jobs:
           permission-issues: write
           permission-pull-requests: write
 
+      # The checkout as Claude finds it, setup's own changes included: what
+      # differs from it at the end is Claude's work. Kept in a git directory
+      # of its own; its tree id is a step output, which nothing Claude runs
+      # can change. Repositories nested in the checkout are left out.
+      - name: Checkout before a long run
+        id: before
+        if: env.LONG_RUN == 'true'
+        run: |
+          set -o pipefail
+          export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
+          dir="$RUNNER_TEMP/before.git"
+          rm -rf "$dir"; git init --quiet --bare "$dir"
+          git --git-dir="$dir" fetch --quiet --depth 1 "file://$GITHUB_WORKSPACE" HEAD
+          export GIT_DIR="$dir" GIT_WORK_TREE="$GITHUB_WORKSPACE"
+          git read-tree FETCH_HEAD
+          nested=()
+          while IFS= read -r g; do nested+=(":(exclude,literal)${g#./}"); done \
+            < <(find . -name node_modules -prune -o -path './*/.git' -print -prune | sed 's#/\.git$##')
+          git add -A -- . "${nested[@]}"
+          {
+            echo "tree=$(git write-tree)"
+            echo "commit=$(git rev-parse FETCH_HEAD)"
+            echo "at=$(date +%s)"
+          } >> "$GITHUB_OUTPUT"
+
       - name: Claude
         id: claude
+        # Below the job's limit, so the steps after it still run.
+        timeout-minutes: ${{ env.LONG_RUN == 'true' && 180 || 60 }}
         uses: anthropics/claude-code-action@925afb53776cf1a2b738c6bdbed37b4d4000ef13 # v1.0.262
         with:
           claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
@@ -479,13 +522,69 @@ jobs:
             --disallowedTools "WebFetch,WebSearch,Bash(bin/kamal:*),Bash(mise exec -- bin/kamal:*),Bash(bundle exec kamal:*),Bash(mise exec -- bundle exec kamal:*),Bash(gem push:*),Bash(gem build:*),Bash(mise exec -- gem push:*),Bash(mise exec -- bundle exec rake release:*),Edit(./.git/**),Write(./.git/**),Edit(../siblings/*/.git/**),Write(../siblings/*/.git/**),Bash(mise exec -- bin/rails db:drop:*),Bash(mise exec -- bin/rails db:reset:*),Bash(mise exec -- bin/rails db:purge:*),Bash(mise exec -- bin/rails credentials:*),Bash(mise exec -- bin/rails dbconsole:*),Bash(mise exec -- bin/rails console:*),Bash(mise exec -- bin/rails server:*)"
             ${{ steps.prompt.outputs.text != '' && format('--append-system-prompt "{0}"', steps.prompt.outputs.text) || '' }}
 
+      # Claude's edits, as an artifact for the leftovers job (and for a human,
+      # if that job fails): the changed files, and the same as a patch. Only
+      # when the token had time to expire or the run failed, so a short run
+      # that chose to leave a file out is not second-guessed. The checkout's
+      # own git settings, which Claude could have changed, are never read: a
+      # new git directory, no user or system config.
+      - name: What Claude left in the checkout
+        id: leftovers
+        if: always() && steps.before.outcome == 'success' && steps.claude.outcome != 'skipped'
+        env:
+          BASH_ENV: ""
+          OUTCOME: ${{ steps.claude.outcome }}
+          EXECUTION: ${{ steps.claude.outputs.execution_file }}
+          BEFORE_TREE: ${{ steps.before.outputs.tree }}
+          STARTED: ${{ steps.before.outputs.at }}
+        run: |
+          set -o pipefail
+          minutes=$(( ($(date +%s) - STARTED) / 60 ))
+          echo "minutes=$minutes" >> "$GITHUB_OUTPUT"
+          if [ "$OUTCOME" = success ] && [ "$minutes" -lt 50 ]; then
+            echo "Finished in $minutes minutes, while its token worked: nothing to do"; exit 0
+          fi
+          out="$RUNNER_TEMP/leftovers"
+          rm -rf "$out"; mkdir -p "$out"
+          export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
+          export GIT_DIR="$RUNNER_TEMP/after.git"
+          rm -rf "$GIT_DIR"; git init --quiet --bare "$GIT_DIR"
+          echo "$RUNNER_TEMP/before.git/objects" > "$GIT_DIR/objects/info/alternates"
+          git read-tree "$BEFORE_TREE"
+          nested=()
+          while IFS= read -r g; do nested+=(":(exclude,literal)${g#./}"); done \
+            < <(find . -name node_modules -prune -o -path './*/.git' -print -prune | sed 's#/\.git$##')
+          # One unreadable file does not lose the rest.
+          GIT_WORK_TREE="$GITHUB_WORKSPACE" git add -A --ignore-errors -- . "${nested[@]}" ||
+            echo "::warning::some files in the checkout could not be read and are left out"
+          after=$(git write-tree)
+          git diff-tree -r --raw --no-renames "$BEFORE_TREE" "$after" > "$out/files"
+          git diff-tree -r -p --binary --no-renames "$BEFORE_TREE" "$after" > "$out/changes.patch"
+          awk '$4 !~ /^0+$/ { print $4 }' "$out/files" | sort -u | git pack-objects --quiet --stdout > "$out/files.pack"
+          cp "$RUNNER_TEMP/branches-before" "$out/branches-before"
+          : > "$out/message.md"
+          if [ "$OUTCOME" = success ] && [ -s "$EXECUTION" ]; then
+            jq -r '[.[] | select(.type == "result") | .result // empty] | last // empty' "$EXECUTION" > "$out/message.md" ||
+              echo "::warning::the final message could not be read"
+          fi
+          echo "$(wc -l < "$out/files" | tr -d ' ') changed file(s) in the checkout"
+          echo "any=true" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always() && steps.leftovers.outputs.any == 'true'
+        with:
+          name: leftovers
+          path: ${{ runner.temp }}/leftovers/
+          retention-days: 7
+
       # What changed in each sibling since the snapshot (commits Claude made
       # included) leaves as a patch; the publish job, not this one, holds a
       # token that can push it. Git options pinned so the runner user's
       # gitconfig cannot change the patch format.
       - name: Sibling patches
         id: patches
-        if: always() && inputs.siblings != '' && steps.claude.outcome == 'success'
+        # Also what a long run had done when it was cut off.
+        if: always() && inputs.siblings != '' && (steps.claude.outcome == 'success' || (env.LONG_RUN == 'true' && steps.claude.outcome == 'failure'))
         env:
           SIBLINGS: ${{ inputs.siblings }}
         run: |
@@ -517,7 +616,8 @@ jobs:
       # pointing at a sibling checkout would not build anywhere else: say so on
       # the issue. New claude/ branches, and the PR's own branch.
       - name: No sibling paths in this repository's branches
-        if: always() && inputs.siblings != '' && steps.claude.outcome == 'success'
+        # Also what a long run had done when it was cut off.
+        if: always() && inputs.siblings != '' && (steps.claude.outcome == 'success' || (env.LONG_RUN == 'true' && steps.claude.outcome == 'failure'))
         env:
           GH_TOKEN: ${{ github.token }}
           NUMBER: ${{ github.event.issue.number || github.event.pull_request.number }}
@@ -670,7 +770,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           ISSUE: ${{ github.event.issue.number }}
-          OUTCOME: ${{ steps.claude.outcome }}
+          # Not a success if a long run's last changes could not be collected.
+          OUTCOME: ${{ steps.leftovers.outcome == 'failure' && 'failure' || steps.claude.outcome }}
         run: |
           gh issue edit "$ISSUE" -R "$GITHUB_REPOSITORY" --remove-label agent --remove-label in-progress
           if [ "$OUTCOME" != "success" ]; then
@@ -764,3 +865,144 @@ jobs:
             tail="The patches are in the run's sibling-patches artifact: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
           fi
           gh issue comment "$NUMBER" -R "$GITHUB_REPOSITORY" --body "$head$lines"$'\n\n'"$tail"
+
+  leftovers:
+    needs: [claude]
+    if: always() && needs.claude.outputs.leftovers == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      issues: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: leftovers
+          path: ${{ runner.temp }}/leftovers
+
+      - name: Fresh deckhand token
+        id: fresh
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        with:
+          app-id: ${{ secrets.DECKHAND_APP_ID }}
+          private-key: ${{ secrets.DECKHAND_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ github.event.repository.name }}
+          permission-contents: write
+          permission-issues: write
+
+      # One more commit on the branch this run made, or a new
+      # claude/issue-<n>- branch, never forced. Nothing from the artifact is
+      # run or checked out. Unsigned, unlike the action's commits; no
+      # Dependabot PR gets here. Workflow files are left out: the App may not
+      # push them, and one would have the whole push refused.
+      - name: Push what Claude could not
+        env:
+          TOKEN: ${{ steps.fresh.outputs.token }}
+          GH_TOKEN: ${{ steps.fresh.outputs.token }}
+          NUMBER: ${{ github.event.issue.number }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          OUTCOME: ${{ needs.claude.outputs.outcome }}
+          MINUTES: ${{ needs.claude.outputs.minutes }}
+          BEFORE_COMMIT: ${{ needs.claude.outputs.before }}
+        run: |
+          set -o pipefail
+          in="$RUNNER_TEMP/leftovers"
+          run="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git"
+          export GIT_DIR="$RUNNER_TEMP/push.git" GIT_TERMINAL_PROMPT=0
+          git init --quiet --bare "$GIT_DIR"
+          GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$TOKEN" | base64 | tr -d '\n')"
+          export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="http.$GITHUB_SERVER_URL/.extraheader" GIT_CONFIG_VALUE_0
+          git unpack-objects -q < "$in/files.pack"
+
+          # The branch this run made: new since before Claude, for this issue.
+          git ls-remote --heads "$url" "claude/issue-$NUMBER-*" | awk '{print $2}' | LC_ALL=C sort > "$RUNNER_TEMP/now"
+          LC_ALL=C sort "$in/branches-before" > "$RUNNER_TEMP/then"
+          ref=$(LC_ALL=C comm -13 "$RUNNER_TEMP/then" "$RUNNER_TEMP/now" | tail -n 1)
+          exists=$ref parent=$ref
+          if [ -z "$ref" ]; then
+            parent=$BEFORE_COMMIT ref="refs/heads/claude/issue-$NUMBER-$(date +%Y%m%d-%H%M)"
+          fi
+          branch=${ref#refs/heads/}
+          git fetch --quiet --depth 1 "$url" "$parent"
+          parent=$(git rev-parse FETCH_HEAD)
+
+          # Each file Claude changed, as it was in the checkout, over the branch.
+          tab=$(printf '\t')
+          grep -iE "$tab\"?\.github/workflows/" "$in/files" | cut -f2- > "$RUNNER_TEMP/omitted" || true
+          git read-tree "$parent"
+          { grep -viE "$tab\"?\.github/workflows/" "$in/files" || true; } |
+            awk -F'\t' '{ split($1, f, " "); if (f[2] != "160000") print f[2] " " f[4] "\t" $2 }' |
+            git update-index --index-info
+          tree=$(git write-tree)
+          saved="" pushed="" sibling=""
+          if git grep -q 'siblings/' "$tree" -- Gemfile Gemfile.lock; then sibling=yes; fi
+          if [ "$tree" != "$(git rev-parse "$parent^{tree}")" ]; then
+            export GIT_AUTHOR_NAME="rebase-deckhand[bot]" GIT_AUTHOR_EMAIL="371703851+rebase-deckhand[bot]@users.noreply.github.com"
+            export GIT_COMMITTER_NAME="$GIT_AUTHOR_NAME" GIT_COMMITTER_EMAIL="$GIT_AUTHOR_EMAIL"
+            if [ "$OUTCOME" = success ]; then title="Last changes for #$NUMBER"; else title="Unfinished work on #$NUMBER"; fi
+            commit=$(git commit-tree "$tree" -p "$parent" -m "$title" \
+              -m "Left in the checkout after $MINUTES minutes and pushed by the workflow: $run")
+            git diff-tree -r --stat "$parent" "$commit"
+            if git push --quiet "$url" "$commit:$ref"; then saved=yes exists=$ref; else
+              saved=no; echo "::error::the changes left in the checkout could not be pushed"
+            fi
+          fi
+
+          # Files the branch changed that are back to their first version in
+          # the checkout: undone after the token expired, or put on the branch
+          # though git ignores them. Named, not guessed at.
+          : > "$RUNNER_TEMP/undone"
+          if [ -n "$exists" ]; then
+            gh api "repos/$GITHUB_REPOSITORY/compare/$DEFAULT_BRANCH...$branch" \
+              --jq '.files[]? | select(.status != "removed") | .filename' > "$RUNNER_TEMP/on-branch" ||
+              echo "::warning::the branch could not be compared with $DEFAULT_BRANCH"
+            pushed=yes
+            python3 -I - "$in/files" "$RUNNER_TEMP/on-branch" > "$RUNNER_TEMP/undone" <<'PY'
+          import sys
+          def unquote(p):
+              if not p.startswith('"'):
+                  return p
+              return p[1:-1].encode("latin-1", "replace").decode("unicode_escape").encode("latin-1").decode("utf-8", "replace")
+          changed = {unquote(l.rstrip("\n").split("\t", 1)[1]) for l in open(sys.argv[1], encoding="utf-8")}
+          for l in open(sys.argv[2], encoding="utf-8"):
+              if l.rstrip("\n") not in changed:
+                  print(l.rstrip("\n"))
+          PY
+          fi
+
+          list() {
+            head -n 20 "$1" | sed 's/^/- `/; s/$/`/'
+            local n; n=$(wc -l < "$1"); [ "$n" -le 20 ] || echo "- and $((n - 20)) more"
+          }
+          {
+            if [ "$OUTCOME" = success ]; then echo "**Finished after $MINUTES minutes.**"
+            else echo "**Stopped after $MINUTES minutes, before the end.**"; fi
+            [ "$saved" != yes ] || echo "What was left in the checkout is on the branch, in a commit of its own."
+            [ "$saved" != no ] || echo "Some changes could not be pushed. They are in the \`leftovers\` artifact of [the run]($run), as \`changes.patch\`, for 7 days."
+            [ -z "$pushed" ] || echo "Branch: [\`$branch\`]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/compare/$DEFAULT_BRANCH...$branch?expand=1)."
+            [ -n "$pushed$saved" ] || [ -s "$RUNNER_TEMP/omitted" ] || echo "It left no change in the checkout and no branch."
+            if [ -n "$sibling" ]; then
+              echo; echo "Heads-up: the branch's Gemfile or Gemfile.lock points at a sibling checkout (\`../siblings/\`). Put the released gem back before merging."
+            fi
+            if [ -s "$RUNNER_TEMP/omitted" ]; then
+              echo; echo "Workflow files it changed, which the App may not push (see \`changes.patch\` in the \`leftovers\` artifact of [the run]($run)):"; list "$RUNNER_TEMP/omitted"
+            fi
+            if [ -s "$RUNNER_TEMP/undone" ]; then
+              echo; echo "On the branch, but not changed in the checkout at the end. Check whether they still belong:"; list "$RUNNER_TEMP/undone"
+            fi
+            echo; head -c 60000 "$in/message.md"
+          } > "$RUNNER_TEMP/comment.md"
+          gh issue comment "$NUMBER" -R "$GITHUB_REPOSITORY" --body-file "$RUNNER_TEMP/comment.md"
+          [ "$saved" != no ]
+
+      # The run's own label step ran before this job.
+      - name: Not a success after all
+        if: failure() || cancelled()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NUMBER: ${{ github.event.issue.number }}
+        run: |
+          gh label create agent-failed -R "$GITHUB_REPOSITORY" --color B60205 \
+            --description "A night queue run did not finish; add agent to retry" 2>/dev/null || true
+          gh issue edit "$NUMBER" -R "$GITHUB_REPOSITORY" --add-label agent-failed
